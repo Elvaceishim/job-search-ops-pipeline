@@ -1,0 +1,19 @@
+# Local data — don't commit database contents or n8n's runtime state
+db/data/
+n8n_data/
+
+# Environment / secrets — never commit real credentials
+.env
+.env.local
+*.pem
+*.key
+
+# OS/editor noise
+.DS_Store
+.vscode/
+__pycache__/
+*.pyc
+
+# Python
+venv/
+.venv/
