@@ -1,8 +1,8 @@
 # Job Search Ops Pipeline
 
-I was checking five job boards by hand every morning. RemoteOK, Remotive, We Work Remotely, Himalayas, Jobicy, tab through each one, skim for anything AI/ML or automation-shaped, ignore the ones I'd already seen yesterday. That's not job searching. That's an unpaid second job, and it was eating the first hour of my day before my actual search even started.
+I was checking five job boards by hand every morning. RemoteOK, Remotive, We Work Remotely, Himalayas, Jobicy, tab through each one, skim for anything AI/ML or automation-shaped, ignore the ones I'd already seen yesterday. That's an unpaid second job, and it was eating the first hour of my day before my actual search even started.
 
-So I built a pipeline that does it instead. Every morning at 8am, it pulls listings from all five sources, scores them against the two role types I'm actually targeting, throws out anything I've already seen, and sends the rest straight to my Telegram with a working apply link. I don't open a single tab anymore.
+So I built a pipeline that does it instead. Every morning at 8 am, it pulls listings from all five sources, scores them against the two role types I'm actually targeting, throws out anything I've already seen, and sends the rest straight to my Telegram with a working apply link. I don't open a single tab anymore.
 
 This document covers what it does, how it's built, and what it took to get it working, because the second part turned out to be more instructive than the first.
 
@@ -21,7 +21,7 @@ Dedup runs off a Postgres unique constraint on each listing's source ID. Rerun t
 
 ## How it's put together
 
-Think of it like a restaurant kitchen. n8n is the expediter, the person calling out orders, tracking what's done, deciding what goes out and when. It doesn't cook anything itself. The FastAPI service is the line cook, it does the actual work of pulling listings and scoring them. Postgres is the ticket rail, the record of what's been made and what's still pending. Telegram is the server carrying the plate to the table.
+Think of it like a restaurant kitchen. n8n is the expediter, the person calling out orders, tracking what's done, deciding what goes out and when. It doesn't cook anything itself. The FastAPI service is the line cook; it does the actual work of pulling listings and scoring them. Postgres is the ticket rail, the record of what's been made and what's still pending. Telegram is the server carrying the plate to the table.
 
 n8n (schedule, orchestration, retry logic, routing)
 → FastAPI service (fetches + scores listings from 5 sources)
@@ -36,9 +36,9 @@ I deliberately split the fetching and scoring logic into its own service instead
 
 The architecture diagram above took maybe twenty minutes to design. Getting it to actually run took most of a day, and every single wall I hit taught me something I wouldn't have learned from a tutorial that hands you a working docker-compose file.
 
-**Disk space killed the first build, and Docker didn't say so directly.** The error was a cryptic layer-extraction failure, not "you're out of space." Checked `df -h`, found 305MB free out of 233GB, cleared out a stack of old installer files I'd forgotten were sitting in Downloads. Lesson: when an error message doesn't make sense, check the boring stuff before the interesting stuff.
+**Disk space killed the first build, and Docker didn't say so directly.** The error was a cryptic layer-extraction failure, not "you're out of space." Checked `df -h`, found 305MB free out of 233GB, and cleared out a stack of old installer files I'd forgotten were sitting in Downloads. Lesson: when an error message doesn't make sense, check the boring stuff before the interesting stuff.
 
-**n8n disables its Execute Command node by default now**, and for a real reason, letting anyone with workflow-edit access run arbitrary shell commands is a legitimate risk in shared environments. Rather than force it back on, I rebuilt the fetch step as an HTTP call to a proper service. Turned out to be the better call anyway, not just a workaround.
+**n8n disables its Execute Command node by default now**, and for a real reason: letting anyone with workflow-edit access run arbitrary shell commands is a legitimate risk in shared environments. Rather than force it back on, I rebuilt the fetch step as an HTTP call to a proper service. Turned out to be the better call anyway, not just a workaround.
 
 **Trying to patch that by installing Python into n8n's own container hit a second, harder wall.** The official n8n image is now a Docker Hardened Image, which means no package manager at all, on purpose. You cannot apk install your way into it. That's what actually forced the FastAPI-service split, which is the architecture decision I'd defend in an interview as the right one regardless of how I arrived at it.
 
@@ -46,7 +46,7 @@ The architecture diagram above took maybe twenty minutes to design. Getting it t
 
 **n8n's own parameterized-query feature has a real bug**: the comma-separated Query Parameters field breaks silently when any value itself contains a comma, and job titles with parentheticals do this constantly (`Infrastructure Automation Engineer (PowerShell, DSC & DevOps)` is a real listing that hit this). Confirmed it was a known, open issue, not my mistake, then worked around it by escaping values manually inside the query text instead of trusting that field.
 
-**A default batching setting quietly merged twenty separate database inserts into one opaque batch call**, which meant every "success" I was seeing was real but useless, I wasn't getting back the actual inserted rows, just a generic confirmation. Caught it by checking Postgres directly instead of trusting n8n's own "workflow executed successfully" banner, which turned out to mean "didn't crash," not "did what I expected."
+**A default batching setting quietly merged twenty separate database inserts into one opaque batch call**, which meant every "success" I was seeing was real but useless; I wasn't getting back the actual inserted rows, just a generic confirmation. Caught it by checking Postgres directly instead of trusting n8n's own "workflow executed successfully" banner, which turned out to mean "didn't crash," not "did what I expected."
 
 None of these were exotic problems. They're the kind of thing that shows up in real operational work and never shows up in a course, because a course hands you a docker-compose file that already works.
 
