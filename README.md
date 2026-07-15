@@ -1,101 +1,63 @@
-# Job Search Ops Pipeline — Project 1
+# Job Search Ops Pipeline
 
-A self-hosted n8n workflow that replaces a previous job-digest script with
-a properly engineered pipeline: idempotent, retryable, and auditable.
+I was checking five job boards by hand every morning. RemoteOK, Remotive, We Work Remotely, Himalayas, Jobicy, tab through each one, skim for anything AI/ML or automation-shaped, ignore the ones I'd already seen yesterday. That's not job searching. That's an unpaid second job, and it was eating the first hour of my day before my actual search even started.
 
-## What this proves (map it to interview language)
+So I built a pipeline that does it instead. Every morning at 8am, it pulls listings from all five sources, scores them against the two role types I'm actually targeting, throws out anything I've already seen, and sends the rest straight to my Telegram with a working apply link. I don't open a single tab anymore.
 
-| Postings said | This project has |
-|---|---|
-| "workflow automation platforms (n8n, Make, Zapier)" | Full n8n workflow, not a screenshot — real JSON you can import and run |
-| "APIs, webhooks, integrations" | Slack API, Postgres, command execution wired together |
-| "error handling", "reliability" | Dead-letter table, retry-on-fail with backoff on every I/O node |
-| "SQL / data handling" | Postgres schema with dedup, status tracking, audit log |
+This document covers what it does, how it's built, and what it took to get it working, because the second part turned out to be more instructive than the first.
 
-## 1. Start the stack
+## What it actually does
+
+Five sources, one scoring pass, one delivery channel:
+
+- **RemoteOK, Remotive, We Work Remotely** via their public APIs and RSS feeds
+- **Himalayas and Jobicy** added later once I realized the first three weren't giving me enough volume
+
+Every title gets scored against a tiered set of patterns. AI/ML engineering roles score 90, automation engineering roles (Automation Engineer, RPA Developer, Workflow Automation, Process Automation) score 88, generative AI adjacent roles score 75, GTM/integration-engineer roles score 65, content strategy roles score 55. Anything scoring 70 or above gets a Telegram message. Anything below just sits in the database, logged but silent, in case I ever want to widen the net and look back.
+
+The scoring isn't a keyword list you match verbatim. It's regex with word boundaries, matching on domain terms plus role terms separately, so "Artificial Intelligence Engineer," "AI/ML Developer," and "Automation Engineer" all catch correctly without me having to spell out every possible phrasing by hand. I learned the hard way that a plain substring match on "ai" will happily match inside "email," so the word-boundary part isn't optional polish, it's the difference between a working filter and a broken one.
+
+Dedup runs off a Postgres unique constraint on each listing's source ID. Rerun the whole pipeline twice in a row and the second run does nothing new, because everything's already been seen. That sounds obvious until you've built the version that doesn't do this and gotten the same job alert four days running.
+
+## How it's put together
+
+Think of it like a restaurant kitchen. n8n is the expediter, the person calling out orders, tracking what's done, deciding what goes out and when. It doesn't cook anything itself. The FastAPI service is the line cook, it does the actual work of pulling listings and scoring them. Postgres is the ticket rail, the record of what's been made and what's still pending. Telegram is the server carrying the plate to the table.
+
+n8n (schedule, orchestration, retry logic, routing)
+→ FastAPI service (fetches + scores listings from 5 sources)
+→ Postgres (dedup, run log, dead-letter queue for failures)
+→ Telegram (delivery, with clickable apply links)
+
+Three containers, one `docker compose up` to stand the whole thing up locally.
+
+I deliberately split the fetching and scoring logic into its own service instead of writing it inline inside n8n. That's not just tidiness. It's the same shape I'd use for a document-processing pipeline or a CRM sync at an actual job: the orchestration layer handles scheduling and retries and branching, and a purpose-built service handles the domain logic. If I want to add a sixth job source next month, I touch one Python file and nothing else. The pipeline doesn't need to know or care.
+
+## The part that actually took the time
+
+The architecture diagram above took maybe twenty minutes to design. Getting it to actually run took most of a day, and every single wall I hit taught me something I wouldn't have learned from a tutorial that hands you a working docker-compose file.
+
+**Disk space killed the first build, and Docker didn't say so directly.** The error was a cryptic layer-extraction failure, not "you're out of space." Checked `df -h`, found 305MB free out of 233GB, cleared out a stack of old installer files I'd forgotten were sitting in Downloads. Lesson: when an error message doesn't make sense, check the boring stuff before the interesting stuff.
+
+**n8n disables its Execute Command node by default now**, and for a real reason, letting anyone with workflow-edit access run arbitrary shell commands is a legitimate risk in shared environments. Rather than force it back on, I rebuilt the fetch step as an HTTP call to a proper service. Turned out to be the better call anyway, not just a workaround.
+
+**Trying to patch that by installing Python into n8n's own container hit a second, harder wall.** The official n8n image is now a Docker Hardened Image, which means no package manager at all, on purpose. You cannot apk install your way into it. That's what actually forced the FastAPI-service split, which is the architecture decision I'd defend in an interview as the right one regardless of how I arrived at it.
+
+**Unescaped SQL broke on the first title with a space in it.** `AI Automation Engineer` got interpreted as two bare column references instead of a string, because I hadn't wrapped it in quotes. Small thing, but it's the exact shape of bug that becomes a SQL injection vulnerability if you don't fix the underlying habit, not just the one query.
+
+**n8n's own parameterized-query feature has a real bug**: the comma-separated Query Parameters field breaks silently when any value itself contains a comma, and job titles with parentheticals do this constantly (`Infrastructure Automation Engineer (PowerShell, DSC & DevOps)` is a real listing that hit this). Confirmed it was a known, open issue, not my mistake, then worked around it by escaping values manually inside the query text instead of trusting that field.
+
+**A default batching setting quietly merged twenty separate database inserts into one opaque batch call**, which meant every "success" I was seeing was real but useless, I wasn't getting back the actual inserted rows, just a generic confirmation. Caught it by checking Postgres directly instead of trusting n8n's own "workflow executed successfully" banner, which turned out to mean "didn't crash," not "did what I expected."
+
+None of these were exotic problems. They're the kind of thing that shows up in real operational work and never shows up in a course, because a course hands you a docker-compose file that already works.
+
+## Stack
+
+n8n, PostgreSQL, FastAPI, Docker Compose, Python, Telegram Bot API.
+
+## Running it yourself
 
 ```bash
-cd jobsearch-automation
-docker compose up -d
+docker compose up -d --build
 ```
 
-This starts Postgres (with the pipeline tables already created from
-`db/init.sql`) and n8n at http://localhost:5678. First visit will ask you
-to create a local owner account — that's normal, it's local-only.
-
-## 2. Set up credentials in n8n
-
-- **Postgres**: Settings > Credentials > New > Postgres.
-  Host `postgres`, DB `n8n`, user `n8n`, password `n8n_local_pw`, port `5432`.
-  (Note: host is `postgres`, the Docker service name — not `localhost`,
-  since n8n reaches it over the Docker network.)
-- **Slack**: you'll need a Slack app with a bot token and `chat:write`
-  scope. If you don't want to set up Slack right now, swap the "Send Slack
-  Digest" node for an Email (SMTP) node — same idea, different output.
-
-## 3. Import the workflow
-
-In n8n: Workflows > Import from File > select
-`workflows/job-search-pipeline.json`.
-
-## 4. Wire in your real script
-
-`scripts/job_digest.py` is a stub with two fake listings, just so you can
-test the full pipeline before touching your real logic. Once you've run it
-once successfully, replace `fetch_listings()` with your actual
-`~/jobdigest/` code — keep the same output contract (see the docstring).
-
-The docker-compose mounts `./scripts` into the n8n container at `/scripts`,
-so the Execute Command node can reach it without any path juggling.
-
-## 5. Run it manually first
-
-Don't wait for 8am. Open the workflow and click "Execute Workflow" to run
-it once by hand. Watch it move through each node — this is where you'll
-actually learn the platform's execution model, not from reading docs.
-
-Then check what landed in Postgres:
-
-```bash
-docker exec -it jobsearch-automation-postgres-1 psql -U n8n -d n8n \
-  -c "SELECT title, company, match_score, status FROM job_listings ORDER BY first_seen_at DESC;"
-```
-
-## 6. Prove the idempotency (this is the part that actually matters)
-
-Run the workflow a second time immediately, without changing anything.
-Query `job_listings` again — row count shouldn't change, and you shouldn't
-get a second Slack message for the same listings. That's the
-`ON CONFLICT (source_id) DO NOTHING` doing its job. This is the single
-detail worth walking an interviewer through: most beginner automations
-will happily spam the same alert on every rerun. Yours won't.
-
-## 7. Prove the failure path
-
-Temporarily break something on purpose — rename `job_digest.py` so the
-Execute Command node fails — and rerun the workflow. Confirm a row appears
-in `pipeline_dead_letter` with the error captured. Then put the script
-back. This 5-minute exercise is what "designed for failure" actually looks
-like in practice, versus just claiming it in a README.
-
-## 8. Turn on scheduling
-
-Once steps 5–7 all check out, toggle the workflow to Active in the n8n UI.
-It'll now run on its own at 8am daily — you can retire the launchd job.
-
-## What to write up afterward
-
-For your portfolio README / LinkedIn post on this project, the honest
-narrative arc is: *had a working script, but it had no memory (would
-re-notify forever) and no failure visibility (would just silently stop
-if a source changed its page structure) — rebuilt it as an orchestrated
-pipeline with dedup state and a dead-letter queue.* That's a real
-engineering upgrade, not a tool swap, and it's the story that actually
-answers "why did you rebuild something that already worked."
-
-## Next: Project 2
-
-Once this is running cleanly for a few real days, we move to the
-invoice/AP automation project — same principles (idempotency, retry,
-audit trail), applied to a domain with genuine business stakes instead
-of a personal script.
+Import `workflows/job-search-pipeline.json` into n8n, wire up a Postgres credential and a Telegram bot token through BotFather, and it runs on its own from there. Full setup notes, including the exact commands I used to debug each of the issues above, are in `SETUP.md` if you want the blow-by-blow instead of the summary.
