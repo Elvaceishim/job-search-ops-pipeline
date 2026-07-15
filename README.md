@@ -1,6 +1,6 @@
 # Job Search Ops Pipeline — Project 1
 
-A self-hosted n8n workflow that replaces the launchd job-digest script with
+A self-hosted n8n workflow that replaces a previous job-digest script with
 a properly engineered pipeline: idempotent, retryable, and auditable.
 
 ## What this proves (map it to interview language)
